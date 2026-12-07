@@ -25,26 +25,61 @@ export async function generateWatermarkedProductFile(params: {
   const baseName =
     orderItem?.mainFileName || product?.mainFileName || `${product?.name || 'Study_Material'}.pdf`;
 
-  let uploadedMeta = null;
+  let uploadedMeta: any = null;
   let fileBytes: ArrayBuffer | null = null;
 
   if (fileId) {
     try {
       uploadedMeta = await getFileRecordFirestore(fileId);
-      if (uploadedMeta?.storagePath) {
-        fileBytes = await getBytes(ref(storage, uploadedMeta.storagePath));
+
+      // FIX: Firestore me field ka naam filePath hai, storagePath nahi.
+      // Dono ko support karo.
+      const pathFromRecord =
+        uploadedMeta?.storagePath ||
+        uploadedMeta?.filePath ||
+        uploadedMeta?.path ||
+        uploadedMeta?.downloadUrl ||
+        uploadedMeta?.url ||
+        '';
+
+      let storagePathToUse = pathFromRecord;
+
+      // Agar filePath full Firebase URL hai to usme se protected_files/... wala hissa nikaalo
+      // Example URL: https://firebasestorage.googleapis.com/v0/b/.../o/protected_files%2Fnotes_...pdf?alt=media
+      if (storagePathToUse.includes('firebasestorage.googleapis.com')) {
+        const match = storagePathToUse.match(/\/o\/(.+?)(\?|$)/);
+        if (match) storagePathToUse = decodeURIComponent(match[1]);
+      }
+
+      // Agar phir bhi URL hi hai to direct fetch se lo (Storage Rules se bachne ke liye)
+      if (storagePathToUse) {
+        if (storagePathToUse.startsWith('http')) {
+          const res = await fetch(storagePathToUse);
+          if (!res.ok) throw new Error('Download URL se file nahi mili: ' + res.status);
+          fileBytes = await res.arrayBuffer();
+        } else {
+          fileBytes = await getBytes(ref(storage, storagePathToUse));
+        }
+      } else {
+        console.warn('File record me storagePath / filePath dono nahi mile. FileId:', fileId, uploadedMeta);
       }
     } catch (err) {
-      console.warn('Fetching protected storage file fallback to generated study PDF:', err);
+      console.error('Original file fetch me error:', err);
+      // Ab yahan fake PDF nahi banayenge, seedha error upar bhej denge
+      throw new Error('Original file Firebase Storage se nahi mili. Admin se check karo. FileId: ' + fileId);
     }
+  }
+
+  // FIX: Agar fileBytes hi nahi mila to AI wali 3-page PDF KABHI mat banao
+  if (!fileBytes) {
+    throw new Error('Original file upload nahi hui hai. Admin Panel me dobara upload karo. FileId: ' + fileId);
   }
 
   // If uploaded file is non-PDF (Word/Excel/PPT/ZIP), return raw bytes securely
   if (
-    fileBytes &&
     uploadedMeta &&
-    !uploadedMeta.mimeType.includes('pdf') &&
-    !uploadedMeta.name.toLowerCase().endsWith('.pdf')
+    !uploadedMeta.mimeType?.includes('pdf') &&
+    !uploadedMeta.name?.toLowerCase().endsWith('.pdf')
   ) {
     return {
       blob: new Blob([fileBytes], { type: uploadedMeta.mimeType }),
@@ -53,14 +88,11 @@ export async function generateWatermarkedProductFile(params: {
   }
 
   let pdfDoc: PDFDocument;
-  if (fileBytes) {
-    try {
-      pdfDoc = await PDFDocument.load(fileBytes, { ignoreEncryption: true });
-    } catch {
-      pdfDoc = await createStudyPdfDocument(product, order.id);
-    }
-  } else {
-    pdfDoc = await createStudyPdfDocument(product, order.id);
+  try {
+    pdfDoc = await PDFDocument.load(fileBytes, { ignoreEncryption: true });
+  } catch (e) {
+    // PDF kharab hai to bhi fake PDF mat banao, error dikhao
+    throw new Error('Original PDF kholne me error aaya. File corrupt hai, dobara upload karo.');
   }
 
   // Stamp customer Name + Mobile + Order ID watermark on every page
@@ -100,6 +132,7 @@ export async function generateWatermarkedProductFile(params: {
 }
 
 async function createStudyPdfDocument(product?: Product, orderId?: string): Promise<PDFDocument> {
+  // Ye function ab Download ke liye use NAHI hoga. Sirf purana code tutne se bachane ke liye rakha hai.
   const pdfDoc = await PDFDocument.create();
   const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const bodyFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
